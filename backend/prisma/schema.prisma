@@ -1,0 +1,313 @@
+// ZaitPay - schema do banco (PostgreSQL)
+// Valores monetários sempre em centavos (BigInt). Nunca use Float para dinheiro.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  CUSTOMER
+  ADMIN
+}
+
+enum UserStatus {
+  ACTIVE
+  BLOCKED
+}
+
+enum WalletKind {
+  CUSTOMER
+  SETTLEMENT // espelho do saldo mantido no parceiro (PSP); pode ficar negativo
+}
+
+enum WalletStatus {
+  ACTIVE
+  FROZEN
+}
+
+enum EntryDirection {
+  DEBIT
+  CREDIT
+}
+
+enum TxType {
+  PIX_IN
+  PIX_OUT
+  TRANSFER
+  CHARGE_PAYMENT
+  REVERSAL
+  ADJUSTMENT
+}
+
+enum TxStatus {
+  PENDING
+  POSTED
+  REVERSED
+}
+
+enum PixKeyType {
+  CPF
+  EMAIL
+  PHONE
+  EVP
+}
+
+enum PixPaymentStatus {
+  PENDING
+  COMPLETED
+  FAILED
+}
+
+enum ChargeStatus {
+  PENDING
+  PAID
+  EXPIRED
+  CANCELED
+}
+
+enum DeliveryStatus {
+  PENDING
+  DELIVERED
+  FAILED
+}
+
+model User {
+  id            String     @id @default(uuid()) @db.Uuid
+  name          String
+  email         String     @unique
+  document      String     @unique // CPF somente dígitos
+  handle        String?    @unique // apelido (@usuario) para receber transferências
+  phone         String?
+  passwordHash  String
+  role          Role       @default(CUSTOMER)
+  status        UserStatus @default(ACTIVE)
+  totpSecretEnc String?
+  totpEnabled   Boolean    @default(false)
+  totpLastStep  BigInt? // último passo TOTP aceito (anti-replay)
+  failedLogins  Int        @default(0)
+  lockedUntil   DateTime?
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  wallet           Wallet?
+  refreshTokens    RefreshToken[]
+  pixKeys          PixKey[]
+  pixPayments      PixPayment[]
+  charges          Charge[]
+  apiKeys          ApiKey[]
+  webhookEndpoints WebhookEndpoint[]
+  auditLogs        AuditLog[]
+}
+
+model RefreshToken {
+  id         String    @id @default(uuid()) @db.Uuid
+  userId     String    @db.Uuid
+  tokenHash  String    @unique
+  familyId   String    @db.Uuid
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  userAgent  String?
+  ip         String?
+  createdAt  DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([familyId])
+}
+
+model Wallet {
+  id            String       @id @default(uuid()) @db.Uuid
+  userId        String?      @unique @db.Uuid
+  kind          WalletKind
+  accountNumber String       @unique
+  balance       BigInt       @default(0)
+  version       Int          @default(0)
+  currency      String       @default("BRL")
+  status        WalletStatus @default(ACTIVE)
+  createdAt     DateTime     @default(now())
+
+  user    User?         @relation(fields: [userId], references: [id])
+  entries LedgerEntry[]
+  pixKeys PixKey[]
+  charges Charge[]
+}
+
+model LedgerTransaction {
+  id             String   @id @default(uuid()) @db.Uuid
+  type           TxType
+  status         TxStatus @default(POSTED)
+  idempotencyKey String?  @unique
+  requestHash    String?
+  description    String?
+  metadata       Json?
+  createdAt      DateTime @default(now())
+
+  entries LedgerEntry[]
+
+  @@index([createdAt])
+}
+
+model LedgerEntry {
+  id            String         @id @default(uuid()) @db.Uuid
+  transactionId String         @db.Uuid
+  walletId      String         @db.Uuid
+  direction     EntryDirection
+  amount        BigInt
+  balanceAfter  BigInt
+  createdAt     DateTime       @default(now())
+
+  transaction LedgerTransaction @relation(fields: [transactionId], references: [id])
+  wallet      Wallet            @relation(fields: [walletId], references: [id])
+
+  @@index([walletId, createdAt(sort: Desc)])
+  @@index([transactionId])
+}
+
+model PixKey {
+  id        String     @id @default(uuid()) @db.Uuid
+  userId    String     @db.Uuid
+  walletId  String     @db.Uuid
+  type      PixKeyType
+  value     String     @unique // normalizado
+  createdAt DateTime   @default(now())
+
+  user   User   @relation(fields: [userId], references: [id])
+  wallet Wallet @relation(fields: [walletId], references: [id])
+
+  @@index([userId])
+}
+
+model PixPayment {
+  id                  String           @id @default(uuid()) @db.Uuid
+  userId              String           @db.Uuid
+  endToEndId          String           @unique
+  keyValue            String
+  recipientName       String?
+  recipientDocument   String? // mascarado
+  amount              BigInt
+  description         String?
+  status              PixPaymentStatus @default(PENDING)
+  failureReason       String?
+  ledgerTxId          String           @db.Uuid
+  reversalTxId        String?          @db.Uuid
+  nextCheckAt         DateTime?
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([status, nextCheckAt])
+}
+
+model Charge {
+  id              String       @id @default(uuid()) @db.Uuid
+  userId          String       @db.Uuid
+  walletId        String       @db.Uuid
+  amount          BigInt
+  description     String?
+  txid            String       @unique
+  brcode          String
+  status          ChargeStatus @default(PENDING)
+  expiresAt       DateTime
+  paidAt          DateTime?
+  paidEndToEndId  String?
+  payerName       String?
+  payerDocument   String? // mascarado
+  ledgerTxId      String?      @db.Uuid
+  externalRef     String? // referência do integrador (API)
+  createdAt       DateTime     @default(now())
+
+  user   User   @relation(fields: [userId], references: [id])
+  wallet Wallet @relation(fields: [walletId], references: [id])
+
+  @@unique([userId, externalRef])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([status, expiresAt])
+}
+
+model ApiKey {
+  id         String    @id @default(uuid()) @db.Uuid
+  userId     String    @db.Uuid
+  name       String
+  prefix     String
+  keyHash    String    @unique
+  scopes     String[]
+  lastUsedAt DateTime?
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model WebhookEndpoint {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @db.Uuid
+  url       String
+  secretEnc String
+  events    String[]
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  user       User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deliveries WebhookDelivery[]
+
+  @@index([userId])
+}
+
+model WebhookDelivery {
+  id             String         @id @default(uuid()) @db.Uuid
+  endpointId     String         @db.Uuid
+  event          String
+  payload        Json
+  status         DeliveryStatus @default(PENDING)
+  attempts       Int            @default(0)
+  nextAttemptAt  DateTime       @default(now())
+  lastStatusCode Int?
+  lastError      String?
+  createdAt      DateTime       @default(now())
+  deliveredAt    DateTime?
+
+  endpoint WebhookEndpoint @relation(fields: [endpointId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextAttemptAt])
+  @@index([endpointId, createdAt(sort: Desc)])
+}
+
+// Eventos recebidos do PSP (deduplicação)
+model PspEvent {
+  id          String    @id @default(uuid()) @db.Uuid
+  provider    String
+  eventId     String
+  type        String
+  payload     Json
+  processedAt DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@unique([provider, eventId])
+}
+
+model AuditLog {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String?  @db.Uuid
+  action    String
+  entity    String?
+  entityId  String?
+  ip        String?
+  userAgent String?
+  metadata  Json?
+  createdAt DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id])
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([action, createdAt(sort: Desc)])
+}
